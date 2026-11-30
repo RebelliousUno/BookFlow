@@ -30,7 +30,7 @@ def activity_details(data: dict[str, Any]) -> dict[str, Any]:
     if user_book is None:
         user_book = {}
     if not isinstance(user_book, dict):
-        raise ValueError("Activity userBook must be an object")
+        raise TypeError("Activity userBook must be an object")
 
     raw_rating = user_book.get("rating")
     rating = None
