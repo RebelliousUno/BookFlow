@@ -1,6 +1,7 @@
 
 import asyncio
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -14,6 +15,7 @@ from goodreads_agent.hardcover_activities_models import (
 )
 
 load_dotenv()
+ACTIVITY_PAGE_SIZE = 100
 
 
 def _create_client() -> Client:
@@ -47,24 +49,42 @@ async def get_books_by_ids(ids: list[int]) -> list[Book]:
     return books
 
 
-async def get_activites(last_run_time: str = "2024-06-01T00:00:00Z") -> list[ActivityItem]:
+async def get_activites(
+    last_run_time: str = "2024-06-01T00:00:00Z",
+    run_until: str | None = None,
+) -> list[ActivityItem]:
     """Fetch activities from the Hardcover API since the last run time."""
+    if run_until is None:
+        run_until = datetime.now(UTC).isoformat()
     client = _create_client()
     query_path = Path(__file__).parent / "queries" / "get_activities.graphql"
-    
     query = gql(query_path.read_text(encoding="utf-8"))
+    activities = []
+    offset = 0
     async with client as session:
-        result = await session.execute(query, variable_values={"lastRunTime":last_run_time})
-        # Assuming 'result' is the dictionary returned by session.execute()
-    validated_data = HardcoverActivityResponse.model_validate(result)
+        while True:
+            result = await session.execute(
+                query,
+                variable_values={
+                    "lastRunTime": last_run_time,
+                    "runUntil": run_until,
+                    "offset": offset,
+                    "limit": ACTIVITY_PAGE_SIZE,
+                },
+            )
+            page = HardcoverActivityResponse.model_validate(result).activities
+            activities.extend(page)
+            if len(page) < ACTIVITY_PAGE_SIZE:
+                break
+            offset += len(page)
 
-    for activity in validated_data.activities:
-        print(f"Activity {activity}")
-        print(f"Event: {activity.event} | Book: {activity.book.title}")
-        if activity.book.book_series:
+    for activity in activities:
+        book_title = activity.book.title if activity.book else "Unknown"
+        print(f"Activity {activity.id}: {activity.event} | Book: {book_title}")
+        if activity.book and activity.book.book_series:
             series = activity.book.book_series[0]
             print(f"Series: {series.series.name} (#{series.position})")
-    return validated_data.activities
+    return activities
 
 
 def main():

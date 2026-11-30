@@ -21,16 +21,25 @@ class ActivityGraphTests(unittest.TestCase):
             try:
                 records = list(tx.run(
                     """
-                    UNWIND $titles AS title
-                    CREATE (b:Book {title: title, hardcover_book_link: title})
+                    UNWIND $books AS book
+                    CREATE (b:Book {
+                        title: book.title,
+                        hardcover_book_id: book.id,
+                        hardcover_book_link: book.link
+                    })
                     RETURN elementId(b) AS node_id, b.title AS title
                     """,
-                    titles=[first_title, second_title],
+                    books=[
+                        {"title": first_title, "id": 101, "link": first_title},
+                        {"title": second_title, "id": 102, "link": second_title},
+                    ],
                 ))
                 params = {"genres": [genre], "moods": [mood]}
                 for _ in range(2):
                     result = tx.run(
-                        database.UPDATE_BOOK_TAGS, title=first_title, book=params
+                        database.UPDATE_BOOK_TAGS,
+                        hardcover_book_id=101,
+                        book=params,
                     ).single(strict=True)
                     self.assertEqual(result["books_updated"], 1)
 

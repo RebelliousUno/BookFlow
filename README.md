@@ -53,9 +53,14 @@ in `~/Library/Logs/GoodReads/worker.log` and errors in
 launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.goodreads.agent.plist"
 ```
 
-**Before enabling unattended runs:** the workflow currently saves its last-run
-timestamp before posting and persistence complete. A later failure can cause
-activities to be skipped, and partial Buffer delivery is not tracked per
-channel. Resolve these reliability issues before relying on retries. Also,
-the existing Compose file uses a development Neo4j password; replace it with a
-secure runtime configuration before deployment.
+The worker paginates Hardcover activity results and uses a fixed UTC run
+boundary. It persists Buffer delivery progress per channel in Neo4j, retries
+only channels not yet acknowledged, and advances the activity watermark in the
+same transaction that saves the post and activities. Empty fetches do not move
+the watermark.
+
+There is an unavoidable small duplicate-delivery window if Buffer accepts a
+post but the worker stops before recording that success in Neo4j; Buffer does
+not provide an idempotency key in this integration. The Compose file uses a
+development Neo4j password and is intended for local use; replace it and
+restrict network exposure before deploying beyond a trusted local machine.

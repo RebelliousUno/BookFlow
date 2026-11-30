@@ -12,8 +12,14 @@ from goodreads_agent.hardcover_activities_models import (
 )
 
 ADD_BOOK_CYPHER = """
-MERGE (b:Book {title: $title})
+OPTIONAL MATCH (legacy:Book {hardcover_book_link: $hardcover_book_link})
+WITH collect(legacy) AS legacy_books
+FOREACH (legacy IN legacy_books |
+    SET legacy.hardcover_book_id = coalesce(legacy.hardcover_book_id, $hardcover_book_id)
+)
+MERGE (b:Book {hardcover_book_id: $hardcover_book_id})
 ON CREATE SET 
+    b.title = $title,
     b.hardcover_book_link = $hardcover_book_link,
     b.page_count = $page_count,
     b.audio_seconds = $audio_seconds,
@@ -46,7 +52,7 @@ FOREACH (tag IN book.moods |
 """
 
 UPDATE_BOOK_TAGS = """
-MATCH (b:Book {title: $title})
+MATCH (b:Book {hardcover_book_id: $hardcover_book_id})
 WITH b, $book AS book
 """ + SAVE_BOOK_TAGS + """
 RETURN count(b) AS books_updated
@@ -60,6 +66,52 @@ RETURN c.value AS last_run_time
 SET_LAST_RUN_TIME = """
 MERGE (c:Config {name: 'last_run_time'})
 SET c.value = $last_run_time
+"""
+
+START_BUFFER_DELIVERY = """
+MERGE (d:BufferDelivery {delivery_id: $delivery_id})
+ON CREATE SET
+    d.content = $content,
+    d.image_url = $image_url,
+    d.stub_mode = $stub_mode,
+    d.channel_ids = $channel_ids,
+    d.delivered_channel_ids = [],
+    d.activity_params = $activity_params,
+    d.pending_run_time = $pending_run_time,
+    d.created_at = datetime()
+RETURN properties(d) AS delivery
+"""
+
+GET_PENDING_BUFFER_DELIVERY = """
+MATCH (d:BufferDelivery)
+WHERE d.completed_at IS NULL
+WITH d
+ORDER BY d.created_at
+LIMIT 1
+RETURN {
+    delivery_id: d.delivery_id,
+    content: d.content,
+    image_url: d.image_url,
+    stub_mode: d.stub_mode,
+    channel_ids: d.channel_ids,
+    delivered_channel_ids: d.delivered_channel_ids
+} AS delivery
+"""
+
+MARK_BUFFER_CHANNEL_DELIVERED = """
+MATCH (d:BufferDelivery {delivery_id: $delivery_id})
+WHERE $channel_id IN d.channel_ids
+SET d.delivered_channel_ids =
+    CASE
+        WHEN $channel_id IN d.delivered_channel_ids THEN d.delivered_channel_ids
+        ELSE d.delivered_channel_ids + $channel_id
+    END
+RETURN d.delivery_id AS delivery_id
+"""
+
+COMPLETE_BUFFER_DELIVERY = """
+MATCH (d:BufferDelivery {delivery_id: $delivery_id})
+RETURN properties(d) AS delivery
 """
 
 SAVE_ACTIVITY_DETAILS = """
@@ -126,6 +178,95 @@ def _activity_database_params(activity: ActivityItem) -> dict[str, Any]:
     }
 
 
+def _activity_database_params_list(
+    activities: list[ActivityItem],
+) -> list[dict[str, Any]]:
+    return [_activity_database_params(activity) for activity in activities]
+
+
+def start_buffer_delivery(
+    delivery_id: str,
+    content: str,
+    image_url: str | None,
+    stub_mode: bool,
+    channel_ids: list[str],
+    activities: list[ActivityItem],
+    pending_run_time: str,
+) -> dict[str, Any]:
+    with driver.session(database=database) as session:
+        record = session.run(
+            START_BUFFER_DELIVERY,
+            delivery_id=delivery_id,
+            content=content,
+            image_url=image_url,
+            stub_mode=stub_mode,
+            channel_ids=channel_ids,
+            activity_params=_activity_database_params_list(activities),
+            pending_run_time=pending_run_time,
+        ).single(strict=True)
+        return record["delivery"]
+
+
+def get_pending_buffer_delivery() -> dict[str, Any] | None:
+    with driver.session(database=database) as session:
+        record = session.run(GET_PENDING_BUFFER_DELIVERY).single()
+        return record["delivery"] if record else None
+
+
+def mark_buffer_channel_delivered(delivery_id: str, channel_id: str) -> None:
+    with driver.session(database=database) as session:
+        record = session.run(
+            MARK_BUFFER_CHANNEL_DELIVERED,
+            delivery_id=delivery_id,
+            channel_id=channel_id,
+        ).single(strict=True)
+        if record["delivery_id"] != delivery_id:
+            raise RuntimeError(f"Failed to record Buffer delivery to {channel_id}")
+
+
+def _complete_buffer_delivery(tx, delivery_id: str) -> int:
+    record = tx.run(
+        COMPLETE_BUFFER_DELIVERY, delivery_id=delivery_id
+    ).single(strict=True)
+    delivery = record["delivery"]
+    missing_channels = set(delivery["channel_ids"]) - set(
+        delivery["delivered_channel_ids"]
+    )
+    if missing_channels:
+        raise RuntimeError(
+            f"Cannot complete Buffer delivery; channels still pending: {sorted(missing_channels)}"
+        )
+
+    activity_params = delivery["activity_params"]
+    result = tx.run(
+        UPDATE_POSTS_AND_ACTIVITIES,
+        social_media_post=delivery["content"],
+        activities=activity_params,
+    ).single(strict=True)
+    saved_count = result["activities_saved"]
+    if saved_count != len(activity_params):
+        raise RuntimeError(
+            f"Expected to save {len(activity_params)} activities, saved {saved_count}"
+        )
+
+    tx.run(
+        SET_LAST_RUN_TIME, last_run_time=delivery["pending_run_time"]
+    ).consume()
+    tx.run(
+        """
+        MATCH (d:BufferDelivery {delivery_id: $delivery_id})
+        SET d.completed_at = datetime()
+        """,
+        delivery_id=delivery_id,
+    ).consume()
+    return saved_count
+
+
+def complete_buffer_delivery(delivery_id: str) -> int:
+    with driver.session(database=database) as session:
+        return session.execute_write(_complete_buffer_delivery, delivery_id)
+
+
 def update_posts_and_activities(
     social_media_post: str, activities: list[ActivityItem]
 ) -> int:
@@ -166,6 +307,7 @@ def add_book(book: Book):
             else []
         )
     params = {
+        "hardcover_book_id": book.id,
         "title": book.title,
         "hardcover_book_link": hardcover_link,
         "page_count": book.pages if book.pages else None,
@@ -184,20 +326,23 @@ def add_book(book: Book):
 def update_book_tags(book: Book):
     with driver.session(database=database) as session:
         record = session.run(
-            UPDATE_BOOK_TAGS, title=book.title, book=book_tag_params(book)
+            UPDATE_BOOK_TAGS,
+            hardcover_book_id=book.id,
+            book=book_tag_params(book),
         ).single(strict=True)
         if record["books_updated"] != 1:
-            raise ValueError(f"Expected one matching book for {book.title!r}")
+            raise ValueError(f"Expected one matching book for Hardcover ID {book.id}")
 
 
-def check_if_book_exists(book_title: str) -> bool:
+def check_if_book_exists(hardcover_book_id: int) -> bool:
     with driver.session(database=database) as session:
         result = session.run(
-            "MATCH (b:Book {title: $book_title}) RETURN b", book_title=book_title
+            "MATCH (b:Book {hardcover_book_id: $hardcover_book_id}) RETURN b",
+            hardcover_book_id=hardcover_book_id,
         )
         result = result.single()
         print(
-            f"Database check for book title '{book_title}': {'Found' if result is not None else 'Not Found'}"
+            f"Database check for Hardcover ID '{hardcover_book_id}': {'Found' if result is not None else 'Not Found'}"
         )
         return result is not None
 

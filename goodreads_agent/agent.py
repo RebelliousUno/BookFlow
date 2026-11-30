@@ -1,5 +1,6 @@
 import os
-from datetime import datetime
+import uuid
+from datetime import UTC, datetime
 
 from dotenv import load_dotenv
 from google import genai
@@ -9,12 +10,11 @@ from google.adk.agents.readonly_context import ReadonlyContext
 from google.genai import types
 
 from goodreads_agent import database
-from goodreads_agent.buffer import post_to_buffer
+from goodreads_agent.buffer import get_channel_ids, post_to_buffer
 from goodreads_agent.database import (
     add_book,
     check_if_book_exists,
     get_last_run_time,
-    set_last_run_time,
 )
 from goodreads_agent.hardcover_activities_models import ActivityItem
 from goodreads_agent.hardcover_api import get_activites
@@ -27,11 +27,6 @@ load_dotenv()
 client = genai.Client()
 GEMINI_MODEL = os.getenv("GOOGLE_MODEL")
 
-def set_last_run_time_in_database(last_run_time: str):
-    set_last_run_time(last_run_time)
-    return Event(state={"last_run_time": last_run_time})
-
-
 def get_last_run_time_from_database():
     last_run_time = get_last_run_time()
     if last_run_time is None:
@@ -40,21 +35,33 @@ def get_last_run_time_from_database():
 
 
 async def read_activities_from_hardcover(last_run_time: str = "2024-06-01T00:00:00Z"):
-    # Fetch activities from the Hardcover API
-    activities = await get_activites(last_run_time)
+    pending_delivery = database.get_pending_buffer_delivery()
+    if pending_delivery:
+        print(
+            "[BUFFER] Resuming pending delivery "
+            f"{pending_delivery['delivery_id']}."
+        )
+        return Event(state={"pending_delivery": pending_delivery})
+
+    pending_run_time = datetime.now(UTC).isoformat()
+    activities = await get_activites(last_run_time, pending_run_time)
     print(f"[HARDCOVER] Fetched {len(activities)} activities since {last_run_time}.")
     return Event(
         state={
             "activities": activities.copy(),
             "all_activities": activities.copy(),
+            "pending_run_time": pending_run_time,
         }
     )
 
 
 def fetch_next_entry_router(
-    activities: list[ActivityItem] | None,
+    activities: list[ActivityItem] | None = None,
     all_activities: list[ActivityItem] | None = None,
+    pending_delivery: dict | None = None,
 ):
+    if pending_delivery:
+        return Event(route="RESUME_PENDING_DELIVERY")
     if activities and len(activities) > 0:
         return Event(route="HAS_MORE_ENTRIES")
     if not all_activities:
@@ -79,12 +86,12 @@ def is_new_book_router(current_activity: ActivityItem = None):
         print("No book title found in current entry.")
         return Event(route="IS_EXISTING_BOOK")
 
-    book_exists = check_if_book_exists(book_title)
+    book_exists = check_if_book_exists(current_activity.book.id)
     return Event(route="IS_EXISTING_BOOK" if book_exists else "IS_NEW_BOOK")
 
 
 def add_book_to_database(current_activity: ActivityItem = None):
-    if current_activity.book:
+    if current_activity and current_activity.book:
         add_book(current_activity.book)
         print("Book added to database.")
     return Event(state={})
@@ -101,6 +108,7 @@ def prepare_post_input(
 ):
     if batched_prompts is None:
         batched_prompts = []
+    book = current_activity.book if current_activity else None
     user_book_data = (
         current_activity.data.get("userBook", {}) if current_activity else {}
     )
@@ -120,9 +128,7 @@ def prepare_post_input(
     edition_format = edition.get("editionFormat", "Unknown Format")
     audio_seconds = edition.get("audioSeconds")
     pages = edition.get("pages") or (
-        current_activity.book.pages
-        if current_activity and current_activity.book
-        else None
+        book.pages if book else None
     )
 
     # Format runtime nicely if it's an audiobook (e.g., converting seconds to hours)
@@ -140,10 +146,8 @@ def prepare_post_input(
     # Format progress nicely if present
     progress_str = f"{progress:.1f}%" if progress is not None else ""
     authors_list = (
-        [c.author.name for c in current_activity.book.contributions]
-        if current_activity
-        and current_activity.book
-        and current_activity.book.contributions
+        [c.author.name for c in book.contributions]
+        if book and book.contributions
         else []
     )
 
@@ -153,8 +157,8 @@ def prepare_post_input(
         Reading Status: {reading_status}
         Format: {edition_format}
         Runtime/Length: {runtime_str if runtime_str else f"{pages} pages" if pages else "Unknown"}
-        Book Title: {current_activity.book.title if current_activity.book else "Unknown"}
-        Book Description: {current_activity.book.description if current_activity.book else "No description available."}
+        Book Title: {book.title if book else "Unknown"}
+        Book Description: {book.description if book else "No description available."}
         Author(s): {authors_list if authors_list else []}
         --- Activity Details ---
         Progress: {progress_str if progress_str else "N/A"}
@@ -164,7 +168,6 @@ def prepare_post_input(
     print(
         f"[POST PREP] Prepared post details for entry: {current_activity.id if current_activity else 'N/A'}"
     )
-    print(new_post_details)
     batched_prompts.append(new_post_details.strip())
     return Event(state={"batched_prompts": batched_prompts})
 
@@ -195,15 +198,13 @@ async def create_social_media_post(batched_prompts: list[str] | None):
         + "\n".join(batched_prompts)
         + create_social_media_post_footer
     )
-    print(create_social_media_prompt)
-    response = await client.aio.models.generate_content(
+    await client.aio.models.generate_content(
         model=GEMINI_MODEL,
         contents=create_social_media_prompt,
         config=types.GenerateContentConfig(
             system_instruction="", response_mime_type="text/plain", temperature=0.7
         ),
     )
-    print("Generated social media post:", response.text)
     if os.getenv("GOODREADS_BACKFILL"):
         print("[BACKFILL MODE] Skipping actual post creation.")
     else:
@@ -211,54 +212,99 @@ async def create_social_media_post(batched_prompts: list[str] | None):
         print("[STUB] Social media post created successfully.")
     return Event(state={"buffer_status": "created_all"})
 
-def post_to_social_media(social_media_post: str | None, current_activity: ActivityItem | None = None):
-    # Call the refactored function which returns a status dict
-    image_url = current_activity.book.image.url if current_activity and current_activity.book and current_activity.book.image else None
-    status_dict = post_to_buffer(social_media_post, image_url=image_url) 
-    
-    # Wrap the dictionary result in an Event for your agent graph
-    return Event(state=status_dict)
+def post_to_social_media(
+    social_media_post: str | None,
+    all_activities: list[ActivityItem] | None,
+    pending_run_time: str,
+):
+    if not social_media_post or not all_activities:
+        return Event(state={"buffer_status": "no_post_content"})
+
+    last_activity = all_activities[-1]
+    image_url = (
+        last_activity.book.image.url
+        if last_activity.book and last_activity.book.image
+        else None
+    )
+    buffer_token = os.getenv("BUFFER_ACCESS_TOKEN")
+    if os.getenv("GOODREADS_BACKFILL") or not buffer_token:
+        stub_mode = True
+        channel_ids = []
+    else:
+        stub_mode = False
+        channel_ids = get_channel_ids(buffer_token)
+    if not stub_mode and not channel_ids:
+        return Event(state={"buffer_status": "no_channels_found"})
+
+    delivery = database.start_buffer_delivery(
+        delivery_id=uuid.uuid4().hex,
+        content=social_media_post,
+        image_url=image_url,
+        stub_mode=stub_mode,
+        channel_ids=channel_ids,
+        activities=all_activities,
+        pending_run_time=pending_run_time,
+    )
+    status = post_to_buffer(
+        delivery["content"],
+        image_url=delivery["image_url"],
+        channel_ids=delivery["channel_ids"],
+        delivered_channel_ids=delivery["delivered_channel_ids"],
+        stub_mode=delivery["stub_mode"],
+        mark_delivered=lambda channel_id: database.mark_buffer_channel_delivered(
+            delivery["delivery_id"], channel_id
+        ),
+    )
+    return Event(
+        state={**status, "delivery_id": delivery["delivery_id"]}
+    )
 
 
 def update_database_with_post_info(
-    social_media_post: str | None,
-    all_activities: list[ActivityItem] | None = None,
-    pending_run_time: str | None = None,
+    buffer_status: str | None = None,
+    delivery_id: str | None = None,
 ):
-    # update the database with the activities, books, and the post and link them together
-    if not social_media_post:
-        print("No social media post content to update in the database.")
-        return Event(state={"buffer_status": "no_post_content"})
-    if not all_activities:
-        print("No activities to update in the database.")
-        return Event(state={"buffer_status": "no_activities"})
+    if buffer_status not in {"posted_all", "stubbed_success"} or not delivery_id:
+        raise RuntimeError(
+            f"Buffer delivery did not complete; status={buffer_status!r}"
+        )
 
-    saved_count = database.update_posts_and_activities(
-        social_media_post, all_activities
-    )
+    saved_count = database.complete_buffer_delivery(delivery_id)
     print(f"[NEO4J] Saved social post and {saved_count} activities.")
-    if pending_run_time:
-        database.set_last_run_time(pending_run_time)
     return Event(state={"workflow_complete": True, "activities_saved": saved_count})
 
 
-def finish_batch():
-    # The last run time is only persisted once the post has been created successfully,
-    # so a model failure (e.g. 503) doesn't skip these activities on the next run.
-    current_run_time = datetime.now().isoformat()
-    return Event(
-        state={
-            "pending_run_time": current_run_time,
-            "status": f"Current Run Time {current_run_time}",
-        }
+def resume_pending_delivery(pending_delivery: dict):
+    status = post_to_buffer(
+        pending_delivery["content"],
+        image_url=pending_delivery.get("image_url"),
+        channel_ids=pending_delivery["channel_ids"],
+        delivered_channel_ids=pending_delivery["delivered_channel_ids"],
+        stub_mode=pending_delivery["stub_mode"],
+        mark_delivered=lambda channel_id: database.mark_buffer_channel_delivered(
+            pending_delivery["delivery_id"], channel_id
+        ),
     )
+    buffer_status = status["buffer_status"]
+    if buffer_status not in {"posted_all", "stubbed_success"}:
+        raise RuntimeError(
+            f"Pending Buffer delivery remains incomplete; status={buffer_status!r}"
+        )
+
+    saved_count = database.complete_buffer_delivery(
+        pending_delivery["delivery_id"]
+    )
+    print(f"[NEO4J] Saved social post and {saved_count} activities.")
+    return Event(state={"workflow_complete": True, "activities_saved": saved_count})
 
 
 def finish_empty_batch():
     print("[HARDCOVER] No activities found; finishing the run.")
-    current_run_time = datetime.now().isoformat()
-    database.set_last_run_time(current_run_time)
-    return Event(state={"status": f"Current Run Time {current_run_time}"})
+    return Event(state={"status": "No activities"})
+
+
+def finish_batch(pending_run_time: str):
+    return Event(state={"status": f"Processing activities through {pending_run_time}"})
 
 
 def end_node():
@@ -276,12 +322,14 @@ root_agent = Workflow(
         (
             fetch_next_entry_router,
             {
+                "RESUME_PENDING_DELIVERY": resume_pending_delivery,
                 "HAS_MORE_ENTRIES": fetch_next_entry,
                 "NO_MORE_ENTRIES": finish_batch,
                 "NO_ACTIVITIES": finish_empty_batch,
             },
         ),
         (finish_empty_batch, end_node),
+        (resume_pending_delivery, end_node),
         (fetch_next_entry, is_new_book_router),
         (
             is_new_book_router,

@@ -1,4 +1,5 @@
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -80,11 +81,11 @@ def _write_stub_post(social_media_post: str, image_url: str | None) -> dict:
             file.write(f"--- Post ---\n{social_media_post}\nImage: {image_url}\n\n")
         print(f"[STUB] Appended post and image to local file: {output_file}")
     except OSError as error:
-        print(f"[STUB] Failed to write to local file due to OS error: {error}")
+        raise RuntimeError("Failed to write the stub post") from error
     return {"buffer_status": "stubbed_success"}
 
 
-def _get_channel_ids(buffer_token: str) -> list[str]:
+def get_channel_ids(buffer_token: str) -> list[str]:
     env_channel_ids = os.getenv("BUFFER_CHANNEL_IDS")
     if env_channel_ids:
         return [channel_id.strip() for channel_id in env_channel_ids.split(",") if channel_id.strip()]
@@ -117,6 +118,9 @@ def _post_to_channel(session, mutation, channel_id: str, post_input: dict) -> bo
             return False
 
         post_id = data.get("post", {}).get("id")
+        if not post_id:
+            print(f"[BUFFER GraphQL] No post ID returned for channel {channel_id}.")
+            return False
         print(f"[BUFFER GraphQL] Posted successfully to channel {channel_id}. Post ID: {post_id}")
         return True
     except (TransportQueryError, TransportServerError) as error:
@@ -131,44 +135,68 @@ def _post_to_channels(
     channel_ids: list[str],
     social_media_post: str,
     image_url: str | None,
-) -> int | None:
+    mark_delivered: Callable[[str], None] | None,
+) -> tuple[set[str], bool]:
     mutation = _load_query("create_post.graphql")
-    success_count = 0
+    delivered_channel_ids = set()
     try:
         with client as session:
             for channel_id in channel_ids:
                 post_input = _build_post_input(social_media_post, channel_id, image_url)
                 if _post_to_channel(session, mutation, channel_id, post_input):
-                    success_count += 1
+                    if mark_delivered is not None:
+                        mark_delivered(channel_id)
+                    delivered_channel_ids.add(channel_id)
     except RequestException as error:
         print(f"[BUFFER] Client connection error: {error}")
-        return None
-    return success_count
+        return delivered_channel_ids, True
+    return delivered_channel_ids, False
 
 
-def post_to_buffer(social_media_post: str | None, image_url: str | None = None):
+def post_to_buffer(
+    social_media_post: str | None,
+    image_url: str | None = None,
+    channel_ids: list[str] | None = None,
+    delivered_channel_ids: list[str] | None = None,
+    mark_delivered: Callable[[str], None] | None = None,
+    stub_mode: bool | None = None,
+):
     """Post an update and optional image to all discovered Buffer channels."""
     if not social_media_post:
         print("No social media post content to send.")
         return {"buffer_status": "no_post_content"}
 
     buffer_token = os.getenv("BUFFER_ACCESS_TOKEN")
-    if os.getenv("GOODREADS_BACKFILL") or not buffer_token:
+    if stub_mode is None:
+        stub_mode = bool(os.getenv("GOODREADS_BACKFILL")) or not buffer_token
+    if stub_mode:
         return _write_stub_post(social_media_post, image_url)
+    if not buffer_token:
+        return {"buffer_status": "missing_buffer_token"}
 
-    channel_ids = _get_channel_ids(buffer_token)
+    if channel_ids is None:
+        channel_ids = get_channel_ids(buffer_token)
     if not channel_ids:
         print("[BUFFER] No target channels found to post to.")
         return {"buffer_status": "no_channels_found"}
 
-    success_count = _post_to_channels(
+    already_delivered = set(delivered_channel_ids or [])
+    pending_channel_ids = [
+        channel_id for channel_id in channel_ids if channel_id not in already_delivered
+    ]
+    if pending_channel_ids and mark_delivered is None:
+        raise ValueError("A delivery persistence callback is required")
+
+    delivered_now, connection_error = _post_to_channels(
         _create_client(buffer_token),
-        channel_ids,
+        pending_channel_ids,
         social_media_post,
         image_url,
+        mark_delivered,
     )
-    if success_count is None:
-        return {"buffer_status": "buffer_network_error"}
-    if success_count > 0:
+    delivered = already_delivered | delivered_now
+    if len(delivered) == len(set(channel_ids)):
         return {"buffer_status": "posted_all"}
-    return {"buffer_status": "buffer_all_failed"}
+    if connection_error and not delivered_now:
+        return {"buffer_status": "buffer_network_error"}
+    return {"buffer_status": "buffer_partial_failure"}

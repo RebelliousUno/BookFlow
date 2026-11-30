@@ -6,7 +6,8 @@
 
 | Property | Type | Description |
 | :--- | :--- | :--- |
-| `title` | String | Book title; used to merge book nodes |
+| `hardcover_book_id` | Integer | Stable Hardcover book ID; used to merge book nodes |
+| `title` | String | Book title |
 | `hardcover_book_link` | String | Hardcover book URL |
 | `page_count` | Integer | Page count |
 | `audio_seconds` | Integer | Audiobook runtime in seconds |
@@ -58,6 +59,19 @@
 | `content` | String | Final formatted text sent to platforms |
 | `posted_at` | DateTime | Database persistence timestamp |
 
+### `BufferDelivery`
+
+| Property | Type | Description |
+| :--- | :--- | :--- |
+| `delivery_id` | String | Unique identifier for one pending batch |
+| `content` | String | Generated post retained across retries |
+| `channel_ids` | List[String] | Buffer channels selected for the batch |
+| `delivered_channel_ids` | List[String] | Channels whose success was recorded |
+| `stub_mode` | Boolean | Whether this batch uses local stub output |
+| `activity_params` | List[Map] | Activities persisted when delivery completes |
+| `pending_run_time` | String | UTC watermark committed after delivery completes |
+| `completed_at` | DateTime | Set after post and activity persistence completes |
+
 ## Relationships
 
 | From | Relationship | To | Description |
@@ -75,6 +89,10 @@
 Genres and moods come from Hardcover's `cached_tags`. They are added for both
 new and existing books when activities are processed. Existing relationships
 are retained if Hardcover later omits a tag.
+
+Book nodes are keyed by `hardcover_book_id`. A legacy book node with the
+matching Hardcover URL is adopted and assigned that ID when it is next
+processed.
 
 To backfill books already in Neo4j, run the following from the project directory
 with the Neo4j and Hardcover environment variables configured:
