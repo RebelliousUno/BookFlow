@@ -90,6 +90,12 @@ def add_book_to_database(current_activity: ActivityItem = None):
     return Event(state={})
 
 
+def update_book_tags_from_activity(current_activity: ActivityItem | None = None):
+    if current_activity and current_activity.book:
+        database.update_book_tags(current_activity.book)
+    return Event(state={})
+
+
 def prepare_post_input(
     current_activity: ActivityItem | None, batched_prompts: list[str] | None = None
 ):
@@ -281,11 +287,12 @@ root_agent = Workflow(
             is_new_book_router,
             {
                 "IS_NEW_BOOK": add_book_to_database,
-                "IS_EXISTING_BOOK": prepare_post_input,
+                "IS_EXISTING_BOOK": update_book_tags_from_activity,
             },
         ),
         (
             add_book_to_database,
+            update_book_tags_from_activity,
             prepare_post_input,
             fetch_next_entry_router,  # Loop back up
         ),

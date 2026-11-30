@@ -9,8 +9,7 @@ from goodreads_agent.activity_details import activity_details
 
 load_dotenv("goodreads_agent/.env")
 
-from goodreads_agent import database  # noqa: E402
-
+from goodreads_agent import database
 
 MIGRATE_ACTIVITIES = """
 UNWIND $activities AS activity
@@ -46,7 +45,7 @@ def migrate(tx):
         try:
             data = json.loads(record["content"])
             if not isinstance(data, dict):
-                raise ValueError("Activity content must be a JSON object")
+                raise TypeError("Activity content must be a JSON object")
             activities.append({"node_id": record["node_id"], **activity_details(data)})
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Invalid activity {record['update_id']}: {exc}") from exc

@@ -19,6 +19,13 @@
 | :--- | :--- | :--- |
 | `name` | String | Author name |
 
+### `Genre` and `Mood`
+
+| Property | Type | Description |
+| :--- | :--- | :--- |
+| `slug` | String | Hardcover tag slug; used to merge nodes |
+| `name` | String | Hardcover tag name |
+
 ### `BookActivity` (Hardcover activity)
 
 | Property | Type | Description |
@@ -56,12 +63,29 @@
 | From | Relationship | To | Description |
 | :--- | :--- | :--- | :--- |
 | `Author` | `WROTE` | `Book` | Connects a book to its authors |
+| `Book` | `BELONGS_TO` | `Genre` | Connects a book to a Hardcover genre |
+| `Book` | `HAS_MOOD` | `Mood` | Connects a book to a Hardcover mood |
 | `BookActivity` | `IS_ABOUT` | `Book` | Connects an activity to a matching book, when found |
 | `BookActivity` | `PROCESSED_BY` | `Social_Post` | Connects each activity in the batch to its generated post |
 | `BookActivity` | `HAS_RATING` | `Rating` | Connects an activity to its rating, if present |
 | `Rating` | `RATED` | `Book` | Connects a rating to the activity's book, when found |
 | `BookActivity` | `HAS_REVIEW` | `Review` | Connects an activity to its review, if present |
 | `Review` | `REVIEWED` | `Book` | Connects a review to the activity's book, when found |
+
+Genres and moods come from Hardcover's `cached_tags`. They are added for both
+new and existing books when activities are processed. Existing relationships
+are retained if Hardcover later omits a tag.
+
+To backfill books already in Neo4j, run the following from the project directory
+with the Neo4j and Hardcover environment variables configured:
+
+```sh
+uv run python -m goodreads_agent.backfill_book_tags
+```
+
+Each book must have a numeric Hardcover ID in its `hardcover_book_link`.
+Hardcover lookups are completed before the graph is updated in one transaction.
+The backfill can be rerun without duplicating nodes or relationships.
 
 The original activity JSON is retained in `content`. Slate reviews are converted
 to plain text; the original rich-text structure remains in that JSON. Missing

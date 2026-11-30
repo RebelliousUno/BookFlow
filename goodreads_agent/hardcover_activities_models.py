@@ -45,6 +45,26 @@ class Book(BaseModel):
     book_series: list[BookSeriesItem] = Field(default_factory=list, alias="book_series")
 
 
+def book_tag_params(book: Book) -> dict[str, list[dict[str, str]]]:
+    tags = book.cached_tags or {}
+    result = {}
+    for category, key in (("Genre", "genres"), ("Mood", "moods")):
+        entries = tags.get(category, [])
+        if not isinstance(entries, list):
+            raise TypeError(f"{category} tags for book {book.id} must be a list")
+        result[key] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise TypeError(f"{category} tag for book {book.id} must be an object")
+            name, slug = entry.get("tag"), entry.get("tagSlug")
+            if not isinstance(name, str) or not isinstance(slug, str):
+                raise TypeError(f"{category} tag name and slug for book {book.id} must be strings")
+            if not name.strip() or not slug.strip():
+                raise ValueError(f"Invalid {category} tag name or slug for book {book.id}")
+            result[key].append({"name": name, "slug": slug})
+    return result
+
+
 class ActivityItem(BaseModel):
     id: int
     event: str

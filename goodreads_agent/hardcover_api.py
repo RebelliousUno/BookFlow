@@ -9,21 +9,14 @@ from gql.transport.httpx import HTTPXAsyncTransport
 
 from goodreads_agent.hardcover_activities_models import (
     ActivityItem,
+    Book,
     HardcoverActivityResponse,
 )
 
 load_dotenv()
-    
-async def get_activites(last_run_time: str = "2024-06-01T00:00:00Z") -> list[ActivityItem]:
-    """
-    Fetches activities from the Hardcover API since the last run time.
-    
-    args:
-        last_run_time (str): The timestamp of the last run in ISO 8601 format. Defaults to "2024-06-01T00:00:00Z".
 
-        returns:
-        list[ActivityItem]: A list of ActivityItem objects representing the activities fetched from the API
-    """
+
+def _create_client() -> Client:
     api_key = os.getenv("HARDCOVER_APP_API_KEY")
     api_url = os.getenv("HARDCOVER_APP_API_URL")
 
@@ -38,7 +31,25 @@ async def get_activites(last_run_time: str = "2024-06-01T00:00:00Z") -> list[Act
     headers={"Authorization": f"Bearer {api_key}"},
    )
 
-    client = Client(transport=transport, fetch_schema_from_transport=False)
+    return Client(transport=transport, fetch_schema_from_transport=False)
+
+
+async def get_books_by_ids(ids: list[int]) -> list[Book]:
+    if not ids:
+        return []
+    query_path = Path(__file__).parent / "queries" / "get_books.graphql"
+    query = gql(query_path.read_text(encoding="utf-8"))
+    books = []
+    async with _create_client() as session:
+        for start in range(0, len(ids), 100):
+            result = await session.execute(query, variable_values={"ids": ids[start:start + 100]})
+            books.extend(Book.model_validate(book) for book in result["books"])
+    return books
+
+
+async def get_activites(last_run_time: str = "2024-06-01T00:00:00Z") -> list[ActivityItem]:
+    """Fetch activities from the Hardcover API since the last run time."""
+    client = _create_client()
     query_path = Path(__file__).parent / "queries" / "get_activities.graphql"
     
     query = gql(query_path.read_text(encoding="utf-8"))

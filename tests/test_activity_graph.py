@@ -8,6 +8,59 @@ import uuid
     "Set BOOKFLOW_NEO4J_INTEGRATION_TEST=1 to run the rollback-only Neo4j test",
 )
 class ActivityGraphTests(unittest.TestCase):
+    def test_book_tags_for_existing_and_backfilled_books(self):
+        from goodreads_agent import database
+        from goodreads_agent.backfill_book_tags import BACKFILL_BOOK_TAGS
+
+        suffix = uuid.uuid4().hex
+        first_title, second_title = "first-" + suffix, "second-" + suffix
+        genre = {"name": "Fantasy", "slug": "genre-" + suffix}
+        mood = {"name": "Adventurous", "slug": "mood-" + suffix}
+        with database.driver.session(database=database.database) as session:
+            tx = session.begin_transaction()
+            try:
+                records = list(tx.run(
+                    """
+                    UNWIND $titles AS title
+                    CREATE (b:Book {title: title, hardcover_book_link: title})
+                    RETURN elementId(b) AS node_id, b.title AS title
+                    """,
+                    titles=[first_title, second_title],
+                ))
+                params = {"genres": [genre], "moods": [mood]}
+                for _ in range(2):
+                    result = tx.run(
+                        database.UPDATE_BOOK_TAGS, title=first_title, book=params
+                    ).single(strict=True)
+                    self.assertEqual(result["books_updated"], 1)
+
+                backfill = [
+                    {"node_id": record["node_id"], "link": record["title"], **params}
+                    for record in records
+                ]
+                for _ in range(2):
+                    result = tx.run(BACKFILL_BOOK_TAGS, books=backfill).single(strict=True)
+                    self.assertEqual(result["books_updated"], 2)
+
+                result = tx.run(
+                    """
+                    MATCH (b:Book)-[g:BELONGS_TO]->(genre:Genre {slug: $genre}),
+                          (b)-[m:HAS_MOOD]->(mood:Mood {slug: $mood})
+                    WHERE b.title IN $titles
+                    RETURN count(DISTINCT b) AS books, count(DISTINCT genre) AS genres,
+                           count(DISTINCT mood) AS moods,
+                           count(DISTINCT g) AS genre_links, count(DISTINCT m) AS mood_links
+                    """,
+                    titles=[first_title, second_title],
+                    genre=genre["slug"],
+                    mood=mood["slug"],
+                ).single(strict=True)
+                self.assertEqual(dict(result), {
+                    "books": 2, "genres": 1, "moods": 1, "genre_links": 2, "mood_links": 2
+                })
+            finally:
+                tx.rollback()
+
     def test_new_and_migrated_activity_links(self):
         from goodreads_agent import database
         from goodreads_agent.migrate_activities import MIGRATE_ACTIVITIES

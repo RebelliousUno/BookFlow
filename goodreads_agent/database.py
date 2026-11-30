@@ -5,7 +5,11 @@ from typing import Any
 from neo4j import GraphDatabase
 
 from goodreads_agent.activity_details import activity_details
-from goodreads_agent.hardcover_activities_models import ActivityItem, Book
+from goodreads_agent.hardcover_activities_models import (
+    ActivityItem,
+    Book,
+    book_tag_params,
+)
 
 ADD_BOOK_CYPHER = """
 MERGE (b:Book {title: $title})
@@ -26,6 +30,26 @@ UNWIND coalesce(authors, []) AS author_name
 MERGE (a:Author {name: author_name})
 MERGE (a)-[:WROTE]->(b)
 RETURN b.title AS title
+"""
+
+SAVE_BOOK_TAGS = """
+FOREACH (tag IN book.genres |
+    MERGE (genre:Genre {slug: tag.slug})
+    SET genre.name = tag.name
+    MERGE (b)-[:BELONGS_TO]->(genre)
+)
+FOREACH (tag IN book.moods |
+    MERGE (mood:Mood {slug: tag.slug})
+    SET mood.name = tag.name
+    MERGE (b)-[:HAS_MOOD]->(mood)
+)
+"""
+
+UPDATE_BOOK_TAGS = """
+MATCH (b:Book {title: $title})
+WITH b, $book AS book
+""" + SAVE_BOOK_TAGS + """
+RETURN count(b) AS books_updated
 """
 
 GET_LAST_RUN_TIME = """
@@ -155,6 +179,15 @@ def add_book(book: Book):
         session.run(ADD_BOOK_CYPHER, params)
 
     print(f"[NEO4J] Merged book: {params['title']} with authors {params['authors']}")
+
+
+def update_book_tags(book: Book):
+    with driver.session(database=database) as session:
+        record = session.run(
+            UPDATE_BOOK_TAGS, title=book.title, book=book_tag_params(book)
+        ).single(strict=True)
+        if record["books_updated"] != 1:
+            raise ValueError(f"Expected one matching book for {book.title!r}")
 
 
 def check_if_book_exists(book_title: str) -> bool:
