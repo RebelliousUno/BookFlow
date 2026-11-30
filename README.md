@@ -25,10 +25,33 @@ The environment file is supplied at runtime and excluded from the image.
 If `BUFFER_ACCESS_TOKEN` is missing or `GOODREADS_BACKFILL` is set, the worker
 uses stub mode; the stub output is lost when the `--rm` container is removed.
 
-Use macOS `launchd` or another host scheduler to run
-`podman compose run --rm worker` at the desired interval, from this project
-directory, after building the image. Ensure scheduled runs cannot overlap and
-capture their output and failures. No scheduler is configured by this setup.
+An hourly macOS LaunchAgent is provided in
+[`launchd/com.goodreads.agent.plist`](./launchd/com.goodreads.agent.plist). It
+starts Neo4j, runs the one-shot worker at the top of each hour, and also runs
+once when loaded. Before enabling it, start the Podman machine, build the image,
+and create the log directory:
+
+```sh
+podman machine start
+cd /Users/matthewrobertson/BookFlow
+podman compose build worker
+mkdir -p "$HOME/Library/Logs/GoodReads"
+mkdir -p "$HOME/Library/LaunchAgents"
+cp launchd/com.goodreads.agent.plist "$HOME/Library/LaunchAgents/"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.goodreads.agent.plist"
+```
+
+The plist uses `/Users/matthewrobertson/BookFlow` as its working directory;
+update that path and the log paths if your checkout or macOS account differs.
+Its `PATH` includes `/opt/podman/bin`, `/opt/homebrew/bin`, and
+`/usr/local/bin`; adjust it if Podman or its Compose provider is elsewhere.
+The Podman machine must be running whenever the job fires. Review worker output
+in `~/Library/Logs/GoodReads/worker.log` and errors in
+`~/Library/Logs/GoodReads/worker-error.log`. To unload the job:
+
+```sh
+launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.goodreads.agent.plist"
+```
 
 **Before enabling unattended runs:** the workflow currently saves its last-run
 timestamp before posting and persistence complete. A later failure can cause

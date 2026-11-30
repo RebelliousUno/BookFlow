@@ -19,16 +19,30 @@
 | :--- | :--- | :--- |
 | `name` | String | Author name |
 
-### `Goodreads_Update` (Hardcover activity)
+### `BookActivity` (Hardcover activity)
 
 | Property | Type | Description |
 | :--- | :--- | :--- |
 | `update_id` | String | Hardcover activity ID |
-| `date` | DateTime | Activity timestamp |
+| `date` | String | Activity timestamp |
 | `post_type` | String | Hardcover activity event |
 | `content` | String | JSON-serialized activity data |
 | `image_url` | String | Book cover image URL |
 | `hardcover_book_id` | Integer | Hardcover book ID |
+
+### `Rating`
+
+| Property | Type | Description |
+| :--- | :--- | :--- |
+| `update_id` | String | Source activity ID |
+| `stars` | Float | Rating from 0 to 5, including decimal values |
+
+### `Review`
+
+| Property | Type | Description |
+| :--- | :--- | :--- |
+| `update_id` | String | Source activity ID |
+| `details` | String | Review text from the Hardcover activity |
 
 ### `Social_Post`
 
@@ -42,13 +56,34 @@
 | From | Relationship | To | Description |
 | :--- | :--- | :--- | :--- |
 | `Author` | `WROTE` | `Book` | Connects a book to its authors |
-| `Goodreads_Update` | `IS_ABOUT` | `Book` | Connects an activity to a matching book, when found |
-| `Goodreads_Update` | `PROCESSED_BY` | `Social_Post` | Connects each activity in the batch to its generated post |
+| `BookActivity` | `IS_ABOUT` | `Book` | Connects an activity to a matching book, when found |
+| `BookActivity` | `PROCESSED_BY` | `Social_Post` | Connects each activity in the batch to its generated post |
+| `BookActivity` | `HAS_RATING` | `Rating` | Connects an activity to its rating, if present |
+| `Rating` | `RATED` | `Book` | Connects a rating to the activity's book, when found |
+| `BookActivity` | `HAS_REVIEW` | `Review` | Connects an activity to its review, if present |
+| `Review` | `REVIEWED` | `Book` | Connects a review to the activity's book, when found |
+
+The original activity JSON is retained in `content`. Slate reviews are converted
+to plain text; the original rich-text structure remains in that JSON. Missing
+ratings or reviews do not create nodes. Each rating and review is keyed by its
+source activity ID, so repeated migration does not duplicate them.
+
+To migrate existing `Goodreads_Update` nodes and backfill their details, stop
+scheduled workers, back up the database, and run from the project directory:
+
+```sh
+uv run python -m goodreads_agent.migrate_activities
+```
+
+The command uses `NEO4J_URL`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`, and
+`NEO4J_DATABASE` from the environment or `goodreads_agent/.env`. It updates all
+activities in one transaction and can be rerun. Deploy the updated worker before
+restarting the schedule; older workers still write `Goodreads_Update` nodes.
 
 Activity IDs identify individual Hardcover updates. A uniqueness constraint is
 recommended:
 
 ```cypher
-CREATE CONSTRAINT update_id_uniq IF NOT EXISTS
-FOR (u:Goodreads_Update) REQUIRE u.update_id IS UNIQUE;
+CREATE CONSTRAINT book_activity_update_id_uniq IF NOT EXISTS
+FOR (u:BookActivity) REQUIRE u.update_id IS UNIQUE;
 ```

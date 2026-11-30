@@ -4,6 +4,7 @@ from typing import Any
 
 from neo4j import GraphDatabase
 
+from goodreads_agent.activity_details import activity_details
 from goodreads_agent.hardcover_activities_models import ActivityItem, Book
 
 ADD_BOOK_CYPHER = """
@@ -37,6 +38,25 @@ MERGE (c:Config {name: 'last_run_time'})
 SET c.value = $last_run_time
 """
 
+SAVE_ACTIVITY_DETAILS = """
+FOREACH (_ IN CASE WHEN activity.rating IS NULL THEN [] ELSE [1] END |
+    MERGE (rating:Rating {update_id: u.update_id})
+    SET rating.stars = activity.rating
+    MERGE (u)-[:HAS_RATING]->(rating)
+    FOREACH (_ IN CASE WHEN b IS NULL THEN [] ELSE [1] END |
+        MERGE (rating)-[:RATED]->(b)
+    )
+)
+FOREACH (_ IN CASE WHEN activity.review IS NULL THEN [] ELSE [1] END |
+    MERGE (review:Review {update_id: u.update_id})
+    SET review.details = activity.review
+    MERGE (u)-[:HAS_REVIEW]->(review)
+    FOREACH (_ IN CASE WHEN b IS NULL THEN [] ELSE [1] END |
+        MERGE (review)-[:REVIEWED]->(b)
+    )
+)
+"""
+
 UPDATE_POSTS_AND_ACTIVITIES = """
 CREATE (p:Social_Post {
     content: $social_media_post,
@@ -44,7 +64,7 @@ CREATE (p:Social_Post {
 })
 WITH p
 UNWIND $activities AS activity
-MERGE (u:Goodreads_Update {update_id: toString(activity.id)})
+MERGE (u:BookActivity {update_id: toString(activity.id)})
 ON CREATE SET
     u.date = activity.created_at,
     u.post_type = activity.event,
@@ -57,6 +77,7 @@ OPTIONAL MATCH (b:Book {hardcover_book_link: activity.hardcover_book_link})
 FOREACH (_ IN CASE WHEN b IS NULL THEN [] ELSE [1] END |
     MERGE (u)-[:IS_ABOUT]->(b)
 )
+""" + SAVE_ACTIVITY_DETAILS + """
 RETURN count(DISTINCT u) AS activities_saved
 """
 
@@ -77,6 +98,7 @@ def _activity_database_params(activity: ActivityItem) -> dict[str, Any]:
         "hardcover_book_link": (
             f"https://hardcover.app/books/{book_id}" if book_id is not None else None
         ),
+        **activity_details(activity.data),
     }
 
 
@@ -129,7 +151,7 @@ def add_book(book: Book):
         "authors": authors_list if authors_list else [],
     }
 
-    with driver.session() as session:
+    with driver.session(database=database) as session:
         session.run(ADD_BOOK_CYPHER, params)
 
     print(f"[NEO4J] Merged book: {params['title']} with authors {params['authors']}")
