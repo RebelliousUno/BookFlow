@@ -8,6 +8,7 @@ from goodreads_agent.activity_details import activity_details
 from goodreads_agent.hardcover_activities_models import (
     ActivityItem,
     Book,
+    book_series_params,
     book_tag_params,
 )
 
@@ -42,7 +43,7 @@ SAVE_BOOK_TAGS = """
 FOREACH (tag IN book.genres |
     MERGE (genre:Genre {slug: tag.slug})
     SET genre.name = tag.name
-    MERGE (b)-[:BELONGS_TO]->(genre)
+    MERGE (b)-[:HAS_GENRE]->(genre)
 )
 FOREACH (tag IN book.moods |
     MERGE (mood:Mood {slug: tag.slug})
@@ -55,6 +56,22 @@ UPDATE_BOOK_TAGS = """
 MATCH (b:Book {hardcover_book_id: $hardcover_book_id})
 WITH b, $book AS book
 """ + SAVE_BOOK_TAGS + """
+RETURN count(b) AS books_updated
+"""
+
+SAVE_BOOK_SERIES = """
+FOREACH (entry IN book.series |
+    MERGE (series:Series {hardcover_series_id: entry.id})
+    SET series.name = entry.name
+    MERGE (b)-[membership:IN_SERIES]->(series)
+    SET membership.position = entry.position
+)
+"""
+
+UPDATE_BOOK_SERIES = """
+MATCH (b:Book {hardcover_book_id: $hardcover_book_id})
+WITH b, $book AS book
+""" + SAVE_BOOK_SERIES + """
 RETURN count(b) AS books_updated
 """
 
@@ -338,6 +355,17 @@ def update_book_tags(book: Book):
             UPDATE_BOOK_TAGS,
             hardcover_book_id=book.id,
             book=book_tag_params(book),
+        ).single(strict=True)
+        if record["books_updated"] != 1:
+            raise ValueError(f"Expected one matching book for Hardcover ID {book.id}")
+
+
+def update_book_series(book: Book):
+    with driver.session(database=database) as session:
+        record = session.run(
+            UPDATE_BOOK_SERIES,
+            hardcover_book_id=book.id,
+            book={"series": book_series_params(book)},
         ).single(strict=True)
         if record["books_updated"] != 1:
             raise ValueError(f"Expected one matching book for Hardcover ID {book.id}")

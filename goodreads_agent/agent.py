@@ -97,9 +97,10 @@ def add_book_to_database(current_activity: ActivityItem = None):
     return Event(state={})
 
 
-def update_book_tags_from_activity(current_activity: ActivityItem | None = None):
+def update_book_metadata_from_activity(current_activity: ActivityItem | None = None):
     if current_activity and current_activity.book:
         database.update_book_tags(current_activity.book)
+        database.update_book_series(current_activity.book)
     return Event(state={})
 
 
@@ -335,12 +336,12 @@ root_agent = Workflow(
             is_new_book_router,
             {
                 "IS_NEW_BOOK": add_book_to_database,
-                "IS_EXISTING_BOOK": update_book_tags_from_activity,
+                "IS_EXISTING_BOOK": update_book_metadata_from_activity,
             },
         ),
         (
             add_book_to_database,
-            update_book_tags_from_activity,
+            update_book_metadata_from_activity,
             prepare_post_input,
             fetch_next_entry_router,  # Loop back up
         ),

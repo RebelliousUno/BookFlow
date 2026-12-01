@@ -1,9 +1,10 @@
+import asyncio
 import json
 import os
 import unittest
 import uuid
 from contextlib import nullcontext
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 @unittest.skipUnless(
@@ -11,6 +12,153 @@ from unittest.mock import patch
     "Set BOOKFLOW_NEO4J_INTEGRATION_TEST=1 to run the rollback-only Neo4j test",
 )
 class ActivityGraphTests(unittest.TestCase):
+    def test_migrates_only_legacy_genre_links_and_preserves_properties(self):
+        from goodreads_agent import database
+        from goodreads_agent.migrate_genre_relationships import MIGRATE_GENRE_RELATIONSHIPS
+
+        suffix = uuid.uuid4().hex
+        with database.driver.session(database=database.database) as session:
+            tx = session.begin_transaction()
+            try:
+                record = tx.run(
+                    """
+                    CREATE (b:Book {title: $title})-[old:BELONGS_TO {old: 'kept', shared: 'old'}]
+                           ->(g:Genre {slug: $title})
+                    CREATE (b)-[:HAS_GENRE {shared: 'current'}]->(g)
+                    CREATE (b)-[:BELONGS_TO]->(:Series {name: $title})
+                    RETURN elementId(b) AS node_id
+                    """,
+                    title=suffix,
+                ).single(strict=True)
+                for expected in (1, 0):
+                    result = tx.run(
+                        MIGRATE_GENRE_RELATIONSHIPS, book_node_ids=[record["node_id"]]
+                    ).single(strict=True)
+                    self.assertEqual(result["migrated"], expected)
+
+                result = tx.run(
+                    """
+                    MATCH (b:Book {title: $title})-[r:HAS_GENRE]->(:Genre)
+                    RETURN count(r) AS links, collect(properties(r)) AS props,
+                           COUNT { (b)-[:BELONGS_TO]->(:Genre) } AS old_genre_links,
+                           COUNT { (b)-[:BELONGS_TO]->(:Series) } AS other_links
+                    """,
+                    title=suffix,
+                ).single(strict=True)
+                self.assertEqual(result["links"], 1)
+                self.assertEqual(result["props"], [{"old": "kept", "shared": "current"}])
+                self.assertEqual(result["old_genre_links"], 0)
+                self.assertEqual(result["other_links"], 1)
+            finally:
+                tx.rollback()
+
+    def test_book_series_updates_and_backfill_are_idempotent(self):
+        from goodreads_agent import database
+        from goodreads_agent import backfill_book_series, backfill_books
+        from goodreads_agent.hardcover_activities_models import Book
+
+        suffix = uuid.uuid4().hex
+        first_id = int(suffix[:12], 16)
+        second_id = int(suffix[12:24], 16)
+        series_id = int(suffix[16:28], 16)
+        other_series_id = int(suffix[20:32], 16)
+        series_name = "Series " + suffix
+        with database.driver.session(database=database.database) as session:
+            tx = session.begin_transaction()
+            try:
+                records = list(tx.run(
+                    """
+                    UNWIND $books AS book
+                    CREATE (b:Book {hardcover_book_id: book.id,
+                                    hardcover_book_link: book.link})
+                    RETURN elementId(b) AS node_id, b.hardcover_book_id AS id,
+                           b.hardcover_book_link AS link
+                    """,
+                    books=[
+                        {"id": first_id, "link": f"https://hardcover.app/books/{first_id}"},
+                        {"id": second_id, "link": f"https://hardcover.app/books/{second_id}"},
+                    ],
+                ))
+                tx.run(
+                    """
+                    MATCH (b:Book {hardcover_book_id: $book_id})
+                    CREATE (b)-[:HAS_GENRE]->(:Genre {slug: $slug, name: $name})
+                    """,
+                    book_id=first_id,
+                    slug=suffix,
+                    name=series_name,
+                ).consume()
+                params = {"series": [
+                    {"id": series_id, "name": series_name, "position": 1.0},
+                    {"id": other_series_id, "name": series_name, "position": None},
+                ]}
+                for _ in range(2):
+                    result = tx.run(
+                        database.UPDATE_BOOK_SERIES,
+                        hardcover_book_id=first_id,
+                        book=params,
+                    ).single(strict=True)
+                    self.assertEqual(result["books_updated"], 1)
+
+                fetched = [
+                    Book.model_validate({
+                        "id": book_id,
+                        "title": "Test",
+                        "book_series": [{
+                            "position": position,
+                            "series": {"id": series_id, "name": series_name, "books_count": 2},
+                        }],
+                    })
+                    for book_id, position in ((first_id, 1.5), (second_id, 2.0))
+                ]
+
+                class BackfillSession:
+                    def run(self, query):
+                        return records
+
+                    def execute_write(self, callback, *args):
+                        return callback(tx, *args)
+
+                with (
+                    patch.object(database.driver, "session", return_value=nullcontext(BackfillSession())),
+                    patch.object(backfill_books, "get_books_by_ids", new_callable=AsyncMock, return_value=fetched),
+                ):
+                    for _ in range(2):
+                        self.assertEqual(asyncio.run(backfill_book_series.backfill()), 2)
+
+                memberships = list(tx.run(
+                    """
+                    MATCH (b:Book)-[r:IN_SERIES]->(s:Series)
+                    WHERE b.hardcover_book_id IN $ids
+                    RETURN b.hardcover_book_id AS book_id, s.hardcover_series_id AS series_id,
+                           s.name AS name, r.position AS position
+                    ORDER BY book_id, series_id
+                    """,
+                    ids=[first_id, second_id],
+                ))
+                self.assertEqual(
+                    {(r["book_id"], r["series_id"], r["name"], r["position"]) for r in memberships},
+                    {
+                        (first_id, series_id, series_name, 1.5),
+                        (first_id, other_series_id, series_name, None),
+                        (second_id, series_id, series_name, 2.0),
+                    },
+                )
+                self.assertEqual(len(memberships), 3)
+                genre = tx.run(
+                    """
+                    MATCH (:Book {hardcover_book_id: $book_id})
+                          -[r:HAS_GENRE]->(g:Genre {slug: $slug})
+                    RETURN count(r) AS links, g.name AS name
+                    """,
+                    book_id=first_id,
+                    slug=suffix,
+                ).single(strict=True)
+                self.assertEqual(genre["links"], 1)
+                self.assertEqual(genre["name"], series_name)
+            finally:
+                tx.rollback()
+
     def test_buffer_delivery_persists_activities_until_completion(self):
         from goodreads_agent import database
         from goodreads_agent.hardcover_activities_models import ActivityItem
@@ -164,7 +312,7 @@ class ActivityGraphTests(unittest.TestCase):
 
                 result = tx.run(
                     """
-                    MATCH (b:Book)-[g:BELONGS_TO]->(genre:Genre {slug: $genre}),
+                    MATCH (b:Book)-[g:HAS_GENRE]->(genre:Genre {slug: $genre}),
                           (b)-[m:HAS_MOOD]->(mood:Mood {slug: $mood})
                     WHERE b.title IN $titles
                     RETURN count(DISTINCT b) AS books, count(DISTINCT genre) AS genres,

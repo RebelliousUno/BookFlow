@@ -18,6 +18,7 @@ class Contribution(BaseModel):
 
 
 class SeriesInfo(BaseModel):
+    id: int
     name: str
     books_count: int = Field(..., alias="books_count")
 
@@ -43,6 +44,17 @@ class Book(BaseModel):
         default_factory=dict, alias="cached_tags"
     )
     book_series: list[BookSeriesItem] = Field(default_factory=list, alias="book_series")
+
+
+def book_series_params(book: Book) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": item.series.id,
+            "name": item.series.name,
+            "position": item.position,
+        }
+        for item in book.book_series
+    ]
 
 
 def book_tag_params(book: Book) -> dict[str, list[dict[str, str]]]:

@@ -27,6 +27,13 @@
 | `slug` | String | Hardcover tag slug; used to merge nodes |
 | `name` | String | Hardcover tag name |
 
+### `Series`
+
+| Property | Type | Description |
+| :--- | :--- | :--- |
+| `hardcover_series_id` | Integer | Stable Hardcover series ID; used to merge series nodes |
+| `name` | String | Series name |
+
 ### `BookActivity` (Hardcover activity)
 
 | Property | Type | Description |
@@ -78,7 +85,8 @@
 | From | Relationship | To | Description |
 | :--- | :--- | :--- | :--- |
 | `Author` | `WROTE` | `Book` | Connects a book to its authors |
-| `Book` | `BELONGS_TO` | `Genre` | Connects a book to a Hardcover genre |
+| `Book` | `HAS_GENRE` | `Genre` | Connects a book to a Hardcover genre |
+| `Book` | `IN_SERIES` | `Series` | Connects a book to a series; `position` is an optional Float |
 | `Book` | `HAS_MOOD` | `Mood` | Connects a book to a Hardcover mood |
 | `BookActivity` | `IS_ABOUT` | `Book` | Connects an activity to a matching book, when found |
 | `BookActivity` | `PROCESSED_BY` | `Social_Post` | Connects each activity in the batch to its generated post |
@@ -90,6 +98,24 @@
 Genres and moods come from Hardcover's `cached_tags`. They are added for both
 new and existing books when activities are processed. Existing relationships
 are retained if Hardcover later omits a tag.
+
+Series memberships come from Hardcover's `book_series` and are saved for both
+new and existing books during activity processing. Series are keyed by ID,
+not name, and a book can belong to multiple series. A missing position leaves
+the relationship without a `position` property. Existing memberships are
+retained if Hardcover later omits them. Genre and series relationships use
+different types, `HAS_GENRE` and `IN_SERIES`.
+
+To migrate existing `BELONGS_TO` genre links to `HAS_GENRE`, stop scheduled
+workers, back up the database, and run:
+
+```sh
+uv run python -m goodreads_agent.migrate_genre_relationships
+```
+
+The migration preserves relationship properties, leaves other `BELONGS_TO`
+links untouched, and can be rerun. Deploy the updated worker before restarting
+the schedule so it does not recreate legacy links.
 
 Book nodes are keyed by `hardcover_book_id`. A legacy book node with the
 matching Hardcover URL is adopted and assigned that ID when it is next
@@ -105,6 +131,15 @@ uv run python -m goodreads_agent.backfill_book_tags
 Each book must have a numeric Hardcover ID in its `hardcover_book_link`.
 Hardcover lookups are completed before the graph is updated in one transaction.
 The backfill can be rerun without duplicating nodes or relationships.
+
+To backfill series memberships for existing books, run:
+
+```sh
+uv run python -m goodreads_agent.backfill_book_series
+```
+
+It uses the same lookup validation and transactional update as the tag
+backfill and can be rerun safely.
 
 The original activity JSON is retained in `content`. Slate reviews are converted
 to plain text; the original rich-text structure remains in that JSON. Missing

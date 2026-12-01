@@ -29,6 +29,7 @@ query GetRecentActivityWithBookDetails($lastRunTime: timestamptz!, $runUntil: ti
           book_series {
             position
             series {
+              id
               name
               books_count
             }

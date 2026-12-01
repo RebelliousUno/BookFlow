@@ -3,5 +3,13 @@ query GetBooksByIds($ids: [Int!]!) {
     id
     title
     cached_tags
+    book_series {
+      position
+      series {
+        id
+        name
+        books_count
+      }
+    }
   }
 }
