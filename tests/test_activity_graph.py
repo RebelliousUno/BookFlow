@@ -1,6 +1,9 @@
+import json
 import os
 import unittest
 import uuid
+from contextlib import nullcontext
+from unittest.mock import patch
 
 
 @unittest.skipUnless(
@@ -8,6 +11,114 @@ import uuid
     "Set BOOKFLOW_NEO4J_INTEGRATION_TEST=1 to run the rollback-only Neo4j test",
 )
 class ActivityGraphTests(unittest.TestCase):
+    def test_buffer_delivery_persists_activities_until_completion(self):
+        from goodreads_agent import database
+        from goodreads_agent.hardcover_activities_models import ActivityItem
+
+        suffix = uuid.uuid4().hex
+        book_id = int(suffix[:12], 16)
+        link = f"https://hardcover.app/books/{book_id}"
+        activities = [
+            ActivityItem(
+                id=int(suffix[12:24], 16),
+                event="UserBookActivity",
+                created_at="2026-12-01T06:20:30+00:00",
+                book_id=book_id,
+                data={"userBook": {"rating": 0, "review": "Café", "progress": 54.7}},
+            ),
+            ActivityItem(
+                id=int(suffix[20:32], 16),
+                event="UserBookActivity",
+                created_at="2026-12-01T07:20:30+00:00",
+                data={"userBook": {"rating": None, "review": None}},
+            ),
+        ]
+        watermark = "2026-12-01T08:00:00+00:00"
+        with database.driver.session(database=database.database) as session:
+            tx = session.begin_transaction()
+            try:
+                tx.run(
+                    "CREATE (:Book {hardcover_book_link: $link})", link=link
+                ).consume()
+                with patch.object(database.driver, "session", return_value=nullcontext(tx)):
+                    delivery = database.start_buffer_delivery(
+                        delivery_id=suffix,
+                        content="Test post",
+                        image_url=None,
+                        stub_mode=False,
+                        channel_ids=["first", "second"],
+                        activities=activities,
+                        pending_run_time=watermark,
+                    )
+
+                self.assertIsNone(delivery["image_url"])
+                with self.assertRaisesRegex(RuntimeError, "channels still pending"):
+                    database._complete_buffer_delivery(tx, suffix)
+
+                tx.run(
+                    database.MARK_BUFFER_CHANNEL_DELIVERED,
+                    delivery_id=suffix,
+                    channel_id="first",
+                ).single(strict=True)
+                pending = tx.run(
+                    """
+                    MATCH (d:BufferDelivery {delivery_id: $delivery_id})
+                    RETURN d.activity_params_json AS activities,
+                           d.delivered_channel_ids AS delivered
+                    """,
+                    delivery_id=suffix,
+                ).single(strict=True)
+                self.assertEqual(pending["delivered"], ["first"])
+                self.assertEqual(
+                    json.loads(pending["activities"]),
+                    database._activity_database_params_list(activities),
+                )
+                with self.assertRaisesRegex(RuntimeError, "second"):
+                    database._complete_buffer_delivery(tx, suffix)
+                tx.run(
+                    database.MARK_BUFFER_CHANNEL_DELIVERED,
+                    delivery_id=suffix,
+                    channel_id="second",
+                ).single(strict=True)
+
+                self.assertEqual(database._complete_buffer_delivery(tx, suffix), 2)
+                result = tx.run(
+                    """
+                    MATCH (d:BufferDelivery {delivery_id: $delivery_id})
+                    MATCH (u:BookActivity {update_id: $activity_id})
+                          -[:PROCESSED_BY]->(p:Social_Post)
+                    MATCH (u)-[:IS_ABOUT]->(b:Book {hardcover_book_link: $link})
+                    MATCH (u)-[:HAS_RATING]->(r:Rating)-[:RATED]->(b)
+                    MATCH (u)-[:HAS_REVIEW]->(v:Review)-[:REVIEWED]->(b)
+                    MATCH (c:Config {name: 'last_run_time'})
+                    RETURN d.completed_at IS NOT NULL AS completed, p.content AS post,
+                           u.content AS activity_json, r.stars AS stars,
+                           v.details AS review, c.value AS watermark
+                    """,
+                    delivery_id=suffix,
+                    activity_id=str(activities[0].id),
+                    link=link,
+                ).single(strict=True)
+                self.assertTrue(result["completed"])
+                self.assertEqual(result["post"], "Test post")
+                self.assertEqual(result["stars"], 0.0)
+                self.assertEqual(result["review"], "Café")
+                self.assertEqual(result["watermark"], watermark)
+                self.assertEqual(json.loads(result["activity_json"]), activities[0].data)
+                second = tx.run(
+                    """
+                    MATCH (u:BookActivity {update_id: $activity_id})
+                          -[:PROCESSED_BY]->(:Social_Post {content: 'Test post'})
+                    OPTIONAL MATCH (u)-[:HAS_RATING|HAS_REVIEW]->(details)
+                    RETURN u.content AS activity_json, count(details) AS details
+                    """,
+                    activity_id=str(activities[1].id),
+                ).single(strict=True)
+                self.assertEqual(json.loads(second["activity_json"]), activities[1].data)
+                self.assertEqual(second["details"], 0)
+            finally:
+                tx.rollback()
+
     def test_book_tags_for_existing_and_backfilled_books(self):
         from goodreads_agent import database
         from goodreads_agent.backfill_book_tags import BACKFILL_BOOK_TAGS

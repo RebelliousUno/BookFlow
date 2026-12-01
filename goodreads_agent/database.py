@@ -76,10 +76,17 @@ ON CREATE SET
     d.stub_mode = $stub_mode,
     d.channel_ids = $channel_ids,
     d.delivered_channel_ids = [],
-    d.activity_params = $activity_params,
+    d.activity_params_json = $activity_params_json,
     d.pending_run_time = $pending_run_time,
     d.created_at = datetime()
-RETURN properties(d) AS delivery
+RETURN {
+    delivery_id: d.delivery_id,
+    content: d.content,
+    image_url: d.image_url,
+    stub_mode: d.stub_mode,
+    channel_ids: d.channel_ids,
+    delivered_channel_ids: d.delivered_channel_ids
+} AS delivery
 """
 
 GET_PENDING_BUFFER_DELIVERY = """
@@ -201,7 +208,9 @@ def start_buffer_delivery(
             image_url=image_url,
             stub_mode=stub_mode,
             channel_ids=channel_ids,
-            activity_params=_activity_database_params_list(activities),
+            activity_params_json=json.dumps(
+                _activity_database_params_list(activities), ensure_ascii=False
+            ),
             pending_run_time=pending_run_time,
         ).single(strict=True)
         return record["delivery"]
@@ -237,7 +246,7 @@ def _complete_buffer_delivery(tx, delivery_id: str) -> int:
             f"Cannot complete Buffer delivery; channels still pending: {sorted(missing_channels)}"
         )
 
-    activity_params = delivery["activity_params"]
+    activity_params = json.loads(delivery["activity_params_json"])
     result = tx.run(
         UPDATE_POSTS_AND_ACTIVITIES,
         social_media_post=delivery["content"],

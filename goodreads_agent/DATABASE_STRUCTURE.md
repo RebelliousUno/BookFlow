@@ -65,10 +65,11 @@
 | :--- | :--- | :--- |
 | `delivery_id` | String | Unique identifier for one pending batch |
 | `content` | String | Generated post retained across retries |
+| `image_url` | String | Optional cover image URL retained across retries |
 | `channel_ids` | List[String] | Buffer channels selected for the batch |
 | `delivered_channel_ids` | List[String] | Channels whose success was recorded |
 | `stub_mode` | Boolean | Whether this batch uses local stub output |
-| `activity_params` | List[Map] | Activities persisted when delivery completes |
+| `activity_params_json` | String | JSON-serialized activities persisted when delivery completes |
 | `pending_run_time` | String | UTC watermark committed after delivery completes |
 | `completed_at` | DateTime | Set after post and activity persistence completes |
 
