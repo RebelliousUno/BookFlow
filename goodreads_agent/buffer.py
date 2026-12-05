@@ -115,7 +115,9 @@ def _post_to_channel(session, mutation, channel_id: str, post_input: dict) -> bo
         data = result.get("createPost", {})
         if "message" in data:
             print(f"[BUFFER GraphQL] Mutation error on channel {channel_id}: {data['message']}")
-            return False
+            # Buffer rejects duplicates when the post is already scheduled/posted,
+            # so retrying can never succeed; treat the channel as delivered.
+            return "already got this one scheduled or posted" in data["message"]
 
         post_id = data.get("post", {}).get("id")
         if not post_id:
